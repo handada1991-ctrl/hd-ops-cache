@@ -44,9 +44,12 @@ jobs:
             -DCMAKE_CUDA_ARCHITECTURES=75 \
             -DCMAKE_CXX_COMPILER=g++ -DCMAKE_CUDA_HOST_COMPILER=g++
 
-      - name: Build tela-cli
+      - name: Build tela-cli + engine libs
         working-directory: tela
-        run: cmake --build build --parallel "$(nproc)" --target tela-cli
+        # tela-cli 本体自足（静态引擎），但 cmake --install 的清单里含 libtela.so 和 tela_w4a4，
+        # 少编任何一个 install 都会失败 → 三个 target 一起编。
+        # tela(SHARED) 复用已编译的 engine 对象（PIC 全局开启），增量只是链接；tela_w4a4 是小集合。
+        run: cmake --build build --parallel "$(nproc)" --target tela-cli tela tela_w4a4
 
       - name: Install + verify cubin
         working-directory: tela
@@ -58,8 +61,9 @@ jobs:
       - name: Package
         run: |
           cd "$GITHUB_WORKSPACE"
+          mv dist tela_dist
           ASSET="tela-dist-sm75-cu13.0-${TELA_SHA:0:7}.tar.gz"
-          tar czf "$ASSET" -C "$GITHUB_WORKSPACE" dist
+          tar czf "$ASSET" tela_dist
           ls -la "$ASSET"
           du -h "$ASSET"
           echo "ASSET=$ASSET" >> $GITHUB_ENV
