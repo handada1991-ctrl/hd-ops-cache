@@ -14,7 +14,7 @@ permissions:
 env:
   TELA_REPO: https://github.com/sfumato-ai/tela.git
   # issue #365 在真 T4 上验证过的 commit
-  TELA_SHA: 86971e180abe7de497b12c3e2086f2e1e2c603c0
+  TELA_SHA: 3509c75c85403cfd758709593e10f4d8c93d9992
 
 jobs:
   build:
