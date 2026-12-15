@@ -1,0 +1,76 @@
+name: build-tela-sm75
+
+# 在 GitHub 的免费 CPU runner 上编译 tela 的 Turing(sm_75) 版本。
+# 编译不需要 GPU；老黄的工具链只是用来生成 cubin。
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+env:
+  TELA_REPO: https://github.com/sfumato-ai/tela.git
+  # issue #365 在真 T4 上验证过的 commit
+  TELA_SHA: 86971e180abe7de497b12c3e2086f2e1e2c603c0
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:13.0.0-devel-ubuntu24.04
+    steps:
+      - name: Toolchain
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends cmake ninja-build git ca-certificates tar xz-utils
+          cmake --version | head -1
+          g++ --version | head -1
+          nvcc --version | tail -2 | head -1
+
+      - name: Fetch tela
+        run: |
+          git init -q tela && cd tela
+          git remote add origin "$TELA_REPO"
+          git fetch -q --depth 1 origin "$TELA_SHA"
+          git checkout -q FETCH_HEAD
+          git rev-parse HEAD
+
+      - name: Configure (sm_75)
+        working-directory: tela
+        run: |
+          cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES=75 \
+            -DCMAKE_CXX_COMPILER=g++ -DCMAKE_CUDA_HOST_COMPILER=g++
+
+      - name: Build tela-cli
+        working-directory: tela
+        run: cmake --build build --parallel "$(nproc)" --target tela-cli
+
+      - name: Install + verify cubin
+        working-directory: tela
+        run: |
+          cmake --install build --prefix "$GITHUB_WORKSPACE/dist"
+          ls -la "$GITHUB_WORKSPACE/dist/bin"
+          cuobjdump --list-elf "$GITHUB_WORKSPACE/dist/bin/tela" | grep -c sm_75 || true
+
+      - name: Package
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          tar czf "tela-dist-sm75-cu13.0-${TELA_SHA:0:7}.tar.gz" -C "$GITHUB_WORKSPACE" dist
+          ls -la *.tar.gz
+          echo "ASSET=tela-dist-sm75-cu13.0-${TELA_SHA:0:7}.tar.gz" >> $GITHUB_ENV
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tela-dist-sm75
+          path: tela-dist-sm75-*.tar.gz
+          retention-days: 90
+
+      - name: Publish release asset
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: tela-dist-sm75-*.tar.gz
+          body: |
+            tela sm_75 (Turing / Tesla T4) build
+            - source: sfumato-ai/tela@${{ env.TELA_SHA }}
+            - cmake: -DCMAKE_CUDA_ARCHITECTURES=75
+            - artifact holds `dist/bin/tela`
