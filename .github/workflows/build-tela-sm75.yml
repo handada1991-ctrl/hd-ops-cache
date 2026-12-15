@@ -1,11 +1,15 @@
 name: build-tela-sm75
 
 # 在 GitHub 的免费 CPU runner 上编译 tela 的 Turing(sm_75) 版本。
-# 编译不需要 GPU；老黄的工具链只是用来生成 cubin。
+# 编译不需要 GPU：nvcc 只负责生成 cubin，所以完全不占 Colab 的 GPU 额度。
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     tags: ["v*"]
+
+permissions:
+  contents: write
 
 env:
   TELA_REPO: https://github.com/sfumato-ai/tela.git
@@ -49,14 +53,16 @@ jobs:
         run: |
           cmake --install build --prefix "$GITHUB_WORKSPACE/dist"
           ls -la "$GITHUB_WORKSPACE/dist/bin"
-          cuobjdump --list-elf "$GITHUB_WORKSPACE/dist/bin/tela" | grep -c sm_75 || true
+          echo "sm_75 cubin 数量: $(cuobjdump --list-elf "$GITHUB_WORKSPACE/dist/bin/tela" | grep -c sm_75 || true)"
 
       - name: Package
         run: |
           cd "$GITHUB_WORKSPACE"
-          tar czf "tela-dist-sm75-cu13.0-${TELA_SHA:0:7}.tar.gz" -C "$GITHUB_WORKSPACE" dist
-          ls -la *.tar.gz
-          echo "ASSET=tela-dist-sm75-cu13.0-${TELA_SHA:0:7}.tar.gz" >> $GITHUB_ENV
+          ASSET="tela-dist-sm75-cu13.0-${TELA_SHA:0:7}.tar.gz"
+          tar czf "$ASSET" -C "$GITHUB_WORKSPACE" dist
+          ls -la "$ASSET"
+          du -h "$ASSET"
+          echo "ASSET=$ASSET" >> $GITHUB_ENV
 
       - uses: actions/upload-artifact@v4
         with:
@@ -65,12 +71,15 @@ jobs:
           retention-days: 90
 
       - name: Publish release asset
-        if: startsWith(github.ref, 'refs/tags/')
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: build-${{ github.run_number }}
+          name: tela sm_75 build #${{ github.run_number }}
           files: tela-dist-sm75-*.tar.gz
           body: |
             tela sm_75 (Turing / Tesla T4) build
-            - source: sfumato-ai/tela@${{ env.TELA_SHA }}
-            - cmake: -DCMAKE_CUDA_ARCHITECTURES=75
-            - artifact holds `dist/bin/tela`
+            - source: `sfumato-ai/tela@${{ env.TELA_SHA }}`
+            - cmake: `-DCMAKE_CUDA_ARCHITECTURES=75`
+            - artifact contains `dist/bin/tela`
+            - on T4 run with `--spark off --vram-budget 12gb`
