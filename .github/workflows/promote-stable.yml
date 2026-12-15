@@ -1,0 +1,61 @@
+name: promote-stable
+
+# 把某个已在 T4 实测通过的构建晋级为 stable 通道。
+# 手动触发，填来源 release 的 tag：
+#   首次建 stable: build-9            （v0.5.21，2026-12-15 全天实测的定版）
+#   以后晋级新版:  tela-v0.5.22-sm75  （先用 TELA_CHANNEL=update 在 T4 测过再晋级）
+# 只是把同一个二进制 asset 复制到 stable release，不重新编译，
+# 保证 stable 里的就是实测过的那一份。
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: "来源 release tag（如 tela-v0.5.22-sm75，首次填 build-9）"
+        required: true
+        type: string
+        default: "build-9"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: promote-stable
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_TAG: ${{ inputs.source_tag }}
+    steps:
+      - name: Download verified build
+        run: |
+          set -euo pipefail
+          gh release download "$SOURCE_TAG" \
+            --repo "${{ github.repository }}" \
+            --pattern 'tela-dist-sm75-cu13.0*.tar.gz' \
+            --dir dl
+          ls -la dl
+          # 来源可能是带 SHA 的存档名，也可能是通道固定名；统一成通道固定名
+          src=$(ls dl/tela-dist-sm75-cu13.0*.tar.gz | head -1)
+          cp "$src" tela-dist-sm75-cu13.0.tar.gz
+          echo "source asset: $src"
+
+      - name: Publish to stable channel
+        run: |
+          set -euo pipefail
+          notes="tela sm_75 (Tesla T4) **stable channel** — T4-verified build.
+          - promoted from release \`$SOURCE_TAG\` on $(date -u +%F)
+          - newest unverified builds live on the \`update\` channel"
+          if gh release view stable --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload stable tela-dist-sm75-cu13.0.tar.gz \
+              --repo "${{ github.repository }}" --clobber
+            gh release edit stable --repo "${{ github.repository }}" \
+              --title "tela sm_75 stable channel" --notes "$notes"
+          else
+            gh release create stable tela-dist-sm75-cu13.0.tar.gz \
+              --repo "${{ github.repository }}" \
+              --title "tela sm_75 stable channel" --notes "$notes"
+          fi
+          echo "stable <- $SOURCE_TAG" >> "$GITHUB_STEP_SUMMARY"
