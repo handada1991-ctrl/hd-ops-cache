@@ -7,6 +7,8 @@ name: promote-stable
 # 只是把同一个二进制 asset 复制到 stable release，不重新编译，
 # 保证 stable 里的就是实测过的那一份。
 on:
+  repository_dispatch:
+    types: [promote-stable]
   workflow_dispatch:
     inputs:
       source_tag:
@@ -27,7 +29,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ github.token }}
-      SOURCE_TAG: ${{ inputs.source_tag }}
+      SOURCE_TAG: ${{ inputs.source_tag || github.event.client_payload.source_tag || 'build-9' }}
     steps:
       - name: Download verified build
         run: |
