@@ -42,14 +42,15 @@ jobs:
         run: |
           cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES=75 \
-            -DCMAKE_CXX_COMPILER=g++ -DCMAKE_CUDA_HOST_COMPILER=g++
+            -DCMAKE_CXX_COMPILER=g++ -DCMAKE_CUDA_HOST_COMPILER=g++ \
+            -DTELA_TESTS=OFF -DTELA_ROOFLINE_BENCH=OFF
 
-      - name: Build tela-cli + engine libs
+      - name: Build (default all)
         working-directory: tela
-        # tela-cli 本体自足（静态引擎），但 cmake --install 的清单里含 libtela.so 和 tela_w4a4，
-        # 少编任何一个 install 都会失败 → 三个 target 一起编。
-        # tela(SHARED) 复用已编译的 engine 对象（PIC 全局开启），增量只是链接；tela_w4a4 是小集合。
-        run: cmake --build build --parallel "$(nproc)" --target tela-cli tela tela_w4a4
+        # 不用 --target 挑 target：tela-cli 的输出文件名也叫 tela（OUTPUT_NAME tela），
+        # 和共享库 target 撞名，--target tela 会被 ninja 解析成那个可执行文件，
+        # libtela.so 反而被跳过（run #2 就是这么失败的）。编 all + 关测试最稳。
+        run: cmake --build build --parallel "$(nproc)"
 
       - name: Install + verify cubin
         working-directory: tela
