@@ -1,25 +1,100 @@
 name: build-tela-sm75
 
-# 在 GitHub 的免费 CPU runner 上编译 tela 的 Turing(sm_75) 版本。
-# 编译不需要 GPU：nvcc 只负责生成 cubin，所以完全不占 Colab 的 GPU 额度。
+# 上游 sfumato-ai/tela 出新版 tag -> 自动编译 Turing(sm_75 / Tesla T4) 版本并发布 release。
+# 编译不需要 GPU：nvcc 只负责生成 cubin，在 GitHub 免费 CPU runner 上跑，不占 Colab 额度。
+# 每小时检查一次上游最新版本 tag；该版本已编译过（release 里已有同名 asset）就跳过，
+# 所以平时每小时只花几秒检查，真正编译只在上游出新版时发生（约 8 分钟）。
+# 也可以手动触发：留空编上游最新版，填 tag/commit 编指定版本，force 强制重编。
+#
+# 双通道（tag 方式）：
+#   tela-vX.Y.Z-sm75  每个上游版本的存档 release，不动
+#   update            移动 tag，永远指向最新上游构建（本 workflow 自动更新）
+#   stable            移动 tag，只指向 T4 实测通过的版本（promote-stable.yml 手动晋级）
+# Colab 驱动默认拉 stable，测新版时 TELA_CHANNEL=update。
 on:
+  schedule:
+    - cron: "17 * * * *"
   workflow_dispatch:
-  push:
-    branches: [main]
-    tags: ["v*"]
+    inputs:
+      tela_ref:
+        description: "上游 tag 或 commit（留空 = 最新版，如 v0.5.22）"
+        required: false
+        type: string
+      force:
+        description: "已编译过也强制重编"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
+concurrency:
+  group: build-tela-sm75
+  cancel-in-progress: false
+
 env:
   TELA_REPO: https://github.com/sfumato-ai/tela.git
-  # issue #365 在真 T4 上验证过的 commit
-  TELA_SHA: 3509c75c85403cfd758709593e10f4d8c93d9992
 
 jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      tela_ref: ${{ steps.resolve.outputs.tela_ref }}
+      tela_sha: ${{ steps.resolve.outputs.tela_sha }}
+    steps:
+      - name: Resolve upstream version
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.tela_ref }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          ref="$INPUT_REF"
+          if [ -z "$ref" ]; then
+            # 查上游最新版本 tag（不用 releases/latest：tag 先出、release 资产后补时也能跟上）
+            ref=$(git ls-remote --tags --refs "$TELA_REPO" 'v[0-9]*.[0-9]*.[0-9]*' \
+              | awk '{print $2}' | sed 's#refs/tags/##' | sort -V | tail -1)
+          fi
+          # tag -> commit SHA（annotated tag 需要 ^{} 解引用）
+          sha=$(git ls-remote "$TELA_REPO" "refs/tags/$ref^{}" | awk '{print $1}')
+          if [ -z "$sha" ]; then
+            sha=$(git ls-remote "$TELA_REPO" "refs/tags/$ref" | awk '{print $1}')
+          fi
+          if [ -z "$sha" ]; then
+            sha="$ref"   # 输入的本身就是 commit SHA
+          fi
+          asset="tela-dist-sm75-cu13.0-${sha:0:7}.tar.gz"
+          echo "上游目标: $ref @ $sha -> $asset"
+          should=true
+          if [ "$FORCE" != "true" ]; then
+            if gh api "repos/${{ github.repository }}/releases?per_page=100" \
+                 --jq '.[].assets[].name' | grep -qx "$asset"; then
+              echo "该版本已编译过，跳过"
+              should=false
+            fi
+          fi
+          {
+            echo "should_build=$should"
+            echo "tela_ref=$ref"
+            echo "tela_sha=$sha"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### tela 上游检查"
+            echo "- 目标版本: \`$ref\` (\`$sha\`)"
+            echo "- 本次编译: \`$should\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
     container: nvidia/cuda:13.0.0-devel-ubuntu24.04
+    env:
+      TELA_REF: ${{ needs.check.outputs.tela_ref }}
+      TELA_SHA: ${{ needs.check.outputs.tela_sha }}
     steps:
       - name: Toolchain
         run: |
@@ -66,6 +141,8 @@ jobs:
           mv dist tela_dist
           ASSET="tela-dist-sm75-cu13.0-${TELA_SHA:0:7}.tar.gz"
           tar czf "$ASSET" tela_dist
+          # 通道 release（update/stable）用固定文件名，覆盖上传时才能顶掉旧版
+          cp "$ASSET" tela-dist-sm75-cu13.0.tar.gz
           ls -la "$ASSET"
           du -h "$ASSET"
           echo "ASSET=$ASSET" >> $GITHUB_ENV
@@ -76,16 +153,31 @@ jobs:
           path: tela-dist-sm75-*.tar.gz
           retention-days: 90
 
-      - name: Publish release asset
-        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
+      - name: Publish version release (archive)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: build-${{ github.run_number }}
-          name: tela sm_75 build #${{ github.run_number }}
-          files: tela-dist-sm75-*.tar.gz
+          tag_name: tela-${{ env.TELA_REF }}-sm75
+          name: tela ${{ env.TELA_REF }} sm_75 (Tesla T4)
+          make_latest: false
+          overwrite_files: true
+          files: tela-dist-sm75-cu13.0-*.tar.gz
           body: |
             tela sm_75 (Turing / Tesla T4) build
-            - source: `sfumato-ai/tela@${{ env.TELA_SHA }}`
+            - upstream: `sfumato-ai/tela` ${{ env.TELA_REF }} @ `${{ env.TELA_SHA }}`
             - cmake: `-DCMAKE_CUDA_ARCHITECTURES=75`
-            - artifact contains `dist/bin/tela`
-            - on T4 run with `--spark off --vram-budget 12gb`
+            - artifact contains `tela_dist/bin/tela`
+            - on T4 run with `--vram-budget 12gb`
+
+      - name: Move update channel to this build
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: update
+          name: tela sm_75 update channel
+          make_latest: false
+          overwrite_files: true
+          files: tela-dist-sm75-cu13.0.tar.gz
+          body: |
+            tela sm_75 (Tesla T4) **update channel** — always the newest upstream build, not yet T4-verified.
+            - current: `sfumato-ai/tela` ${{ env.TELA_REF }} @ `${{ env.TELA_SHA }}`
+            - archive release: `tela-${{ env.TELA_REF }}-sm75`
+            - verified builds are promoted to the `stable` channel instead
