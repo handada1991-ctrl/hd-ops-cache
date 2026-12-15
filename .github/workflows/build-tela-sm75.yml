@@ -60,6 +60,7 @@ jobs:
           echo "sm_75 cubin 数量: $(cuobjdump --list-elf "$GITHUB_WORKSPACE/dist/bin/tela" | grep -c sm_75 || true)"
 
       - name: Package
+        shell: bash   # 容器 job 默认 sh(dash)，${VAR:0:7} 是 bash 语法，会 Bad substitution
         run: |
           cd "$GITHUB_WORKSPACE"
           mv dist tela_dist
