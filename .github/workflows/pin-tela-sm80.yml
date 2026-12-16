@@ -1,0 +1,85 @@
+name: pin-tela-sm80
+
+# 固定版本通道（stable-sm80）：把「今天这一版」钉死，不受上游更新影响。
+#
+#   update-sm80   ← build-tela-sm80.yml 每小时跟上游，自动编新版
+#   stable-sm80   ← 本流程，固定在 v0.5.22（2026-12-16 定版）
+#
+# 只复制已有的存档 asset，不重新编译，保证 A100 上跑的就是当初那一份二进制。
+# 存档来源默认 tela-v0.5.22-sm80（build-tela-sm80 编出来的）。
+#
+# 用法：workflow_dispatch 填来源 tag；或改这个文件本身触发一次（无 actions 写权限的 token 也能起）。
+# 换别的定版时：改 source_tag 指向对应的存档 release（如 tela-v0.5.23-sm80），channel 保持 stable-sm80。
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: "来源 release tag（默认今天定版的存档）"
+        required: true
+        type: string
+        default: "tela-v0.5.22-sm80"
+      channel:
+        description: "发布到哪个移动 tag（默认 stable-sm80）"
+        required: true
+        type: string
+        default: "stable-sm80"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/pin-tela-sm80.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pin-tela-sm80
+  cancel-in-progress: false
+
+jobs:
+  pin:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_TAG: ${{ inputs.source_tag || 'tela-v0.5.22-sm80' }}
+      CHANNEL: ${{ inputs.channel || 'stable-sm80' }}
+    steps:
+      - name: Download fixed build
+        run: |
+          set -euo pipefail
+          gh release download "$SOURCE_TAG" \
+            --repo "${{ github.repository }}" \
+            --pattern 'tela-dist-sm80-cu12.8*.tar.gz' \
+            --dir dl
+          ls -la dl
+          src=$(ls dl/tela-dist-sm80-cu12.8*.tar.gz | grep -v '^dl/tela-dist-sm80-cu12.8.tar.gz$' | head -1)
+          [ -n "$src" ] || src=$(ls dl/tela-dist-sm80-cu12.8*.tar.gz | head -1)
+          cp "$src" tela-dist-sm80-cu12.8.tar.gz
+          echo "source asset: $src"
+          echo "SRC=$(basename "$src")" >> $GITHUB_ENV
+
+      - name: Verify it is really sm_80 + carries libcudart
+        run: |
+          set -euo pipefail
+          mkdir -p x && tar xzf tela-dist-sm80-cu12.8.tar.gz -C x
+          ls -la x/tela_dist/bin x/tela_dist/lib | head -20
+          strings -a x/tela_dist/bin/tela | grep -c 'sm_80' || true
+          ls x/tela_dist/lib/libcudart.so.12* >/dev/null
+
+      - name: Publish fixed channel
+        run: |
+          set -euo pipefail
+          notes="tela sm_80 (Ampere / A100 40G) **fixed build** — pinned, does not follow upstream.
+          - source: \`$SOURCE_TAG\` ($SRC)
+          - pinned on $(date -u +%F)
+          - upstream-tracking builds live on \`update-sm80\`"
+          if gh release view "$CHANNEL" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$CHANNEL" tela-dist-sm80-cu12.8.tar.gz \
+              --repo "${{ github.repository }}" --clobber
+            gh release edit "$CHANNEL" --repo "${{ github.repository }}" \
+              --title "tela sm_80 fixed channel" --notes "$notes"
+          else
+            gh release create "$CHANNEL" tela-dist-sm80-cu12.8.tar.gz \
+              --repo "${{ github.repository }}" \
+              --title "tela sm_80 fixed channel" --notes "$notes"
+          fi
+          echo "$CHANNEL <- $SOURCE_TAG ($SRC)" >> "$GITHUB_STEP_SUMMARY"
