@@ -110,11 +110,16 @@ jobs:
       - name: Toolchain
         run: |
           apt-get update -qq
-          apt-get install -y -qq --no-install-recommends ninja-build git ca-certificates tar xz-utils wget
-          # Ubuntu 22.04 自带 cmake 3.22，tela 要 >=3.28，用官方预编译包
+          apt-get install -y -qq --no-install-recommends ninja-build git ca-certificates tar xz-utils wget software-properties-common gnupg
+          # Ubuntu 22.04 自带 cmake 3.22 / gcc 11，tela 要 cmake>=3.28 且用 C++20 <format>（gcc>=13）
           wget -q https://github.com/Kitware/CMake/releases/download/v3.29.6/cmake-3.29.6-linux-x86_64.tar.gz
           tar xzf cmake-3.29.6-linux-x86_64.tar.gz -C /opt
           ln -sf /opt/cmake-3.29.6-linux-x86_64/bin/cmake /usr/local/bin/cmake
+          add-apt-repository -y ppa:ubuntu-toolchain-r/test >/dev/null 2>&1
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends g++-13 gcc-13
+          update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-13 60
+          update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-13 60
           cmake --version | head -1
           g++ --version | head -1
           nvcc --version | tail -2 | head -1
@@ -130,9 +135,14 @@ jobs:
       - name: Configure (sm_80)
         working-directory: tela
         run: |
+          # 静态链 libstdc++/libgcc：这样二进制只依赖 glibc 2.35（22.04 自带），
+          # 不会把 gcc-13 的 GLIBCXX 3.4.32 带进运行时依赖。
           cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CUDA_ARCHITECTURES=80 \
-            -DCMAKE_CXX_COMPILER=g++ -DCMAKE_CUDA_HOST_COMPILER=g++ \
+            -DCMAKE_CXX_COMPILER=g++-13 -DCMAKE_CUDA_HOST_COMPILER=g++-13 \
+            -DCMAKE_CXX_FLAGS="-static-libstdc++ -static-libgcc" \
+            -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
             -DTELA_TESTS=OFF -DTELA_ROOFLINE_BENCH=OFF
 
       - name: Build (default all)
