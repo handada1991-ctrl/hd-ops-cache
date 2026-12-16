@@ -1,26 +1,30 @@
 name: build-tela-sm80
 
 # 上游 tela 的 release fatbin 只有 sm_86 / sm_89 / sm_120，A100 是 sm_80，
-# 官方 release 装不上，只能自己编。
-# 这个 workflow 专门编 Ampere 的 sm_80（A100 40G / 启智 A100 单卡）。
+# 官方包装不上，只能自己编。这份流程跟 build-tela-sm75 同构，只是架构换成 80。
 #
-# 为什么用 CUDA 12.8 而不是 13.0：
+# 上游出新版 -> 自动编译 Ampere(sm_80 / A100) 版本并发布。
+# 每小时检查一次上游最新 tag；该版本已编过（release 里已有同名 asset）就跳过，
+# 平时每小时只花几秒，真正编译只在上游出新版时发生。
+#
+# 双通道（跟 sm75 分开，避免 tag 互相覆盖）：
+#   tela-vX.Y.Z-sm80  每个上游版本的存档 release，不动
+#   update-sm80       移动 tag，永远指向最新上游构建（本 workflow 自动更新）
+#   stable-sm80       移动 tag，只指向 A100 实测通过的版本（promote-sm80.yml 晋级）
+#
+# 为什么 CUDA 12.8 而不是 13.0：
 #   启智 A100 容器是 torch 2.6+cu124（驱动 550 级），CUDA 13 的二进制在里面起不来
-#   （libcudart.so.13 需要 580+ 驱动）。12.8 的 libcudart.so.12 带进 tela_dist/lib，
-#   配 LD_LIBRARY_PATH 就能在 cu124 容器里跑。
-#
-# 纯 CPU runner 编译，不占 GPU：nvcc 只生成 cubin。
+#   （libcudart.so.13 要 580+ 驱动）。12.8 的 libcudart.so.12 打进 tela_dist/lib，
+#   运行时用 LD_LIBRARY_PATH 指过去即可。
 on:
-  # 改这个文件本身就触发一次编译（check 阶段会跳过已编译过的版本），
-  # 这样没有 workflow_dispatch 权限的 token 也能起构建。
-  push:
-    branches: [main]
-    paths:
-      - ".github/workflows/build-tela-sm80.yml"
+  schedule:
+    - cron: "47 * * * *"
+  repository_dispatch:
+    types: [build-tela-sm80]
   workflow_dispatch:
     inputs:
       tela_ref:
-        description: "上游 tag 或 commit（留空 = 上游最新版，如 v0.5.22）"
+        description: "上游 tag 或 commit（留空 = 最新版，如 v0.5.22）"
         required: false
         type: string
       force:
@@ -28,6 +32,12 @@ on:
         required: false
         type: boolean
         default: false
+  # 改这个文件本身就检查/编一次（check 阶段会跳过已编过的版本），
+  # 这样没有 actions 写权限的 token 也能起构建。
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-tela-sm80.yml"
 
 permissions:
   contents: write
@@ -82,6 +92,11 @@ jobs:
             echo "tela_ref=$ref"
             echo "tela_sha=$sha"
           } >> "$GITHUB_OUTPUT"
+          {
+            echo "### tela sm_80 上游检查"
+            echo "- 目标版本: \`$ref\` (\`$sha\`)"
+            echo "- 本次编译: \`$should\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   build:
     needs: check
@@ -127,14 +142,14 @@ jobs:
           cmake --install build --prefix "$GITHUB_WORKSPACE/dist"
           ls -la "$GITHUB_WORKSPACE/dist/bin"
           echo "sm_80 cubin 数量: $(cuobjdump --list-elf "$GITHUB_WORKSPACE/dist/bin/tela" | grep -c sm_80 || true)"
-          echo "--- 实际用到的 cubin 架构:"
+          echo "--- 实际 cubin 架构:"
           cuobjdump --list-elf "$GITHUB_WORKSPACE/dist/bin/tela" | sed -n 's/.*\(sm_[0-9]*\).*/\1/p' | sort | uniq -c || true
 
       - name: Bundle CUDA runtime
+        shell: bash   # 容器 job 默认 sh(dash)，不认 set -o pipefail
         run: |
           set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/dist/lib"
-          # cu124 容器里没有 12.8 的 libcudart，自带一份，运行时 LD_LIBRARY_PATH 指过去
           cp -v /usr/local/cuda/lib64/libcudart.so.12* "$GITHUB_WORKSPACE/dist/lib/" || true
           echo "--- ldd:"; ldd "$GITHUB_WORKSPACE/dist/bin/tela" || true
           echo "--- 无 GPU 冒烟:"
@@ -147,6 +162,8 @@ jobs:
           mv dist tela_dist
           ASSET="tela-dist-sm80-cu12.8-${TELA_SHA:0:7}.tar.gz"
           tar czf "$ASSET" tela_dist
+          # 通道 release 用固定名，覆盖上传时才能顶掉旧版
+          cp "$ASSET" tela-dist-sm80-cu12.8.tar.gz
           ls -la "$ASSET"
           du -h "$ASSET"
           echo "ASSET=$ASSET" >> $GITHUB_ENV
@@ -172,5 +189,18 @@ jobs:
             - cmake: `-DCMAKE_CUDA_ARCHITECTURES=80`
             - artifact contains `tela_dist/bin/tela`
             - 运行时把 `tela_dist/lib` 加进 `LD_LIBRARY_PATH`
-            - 注意：上游 banner 会把 sm_80 印成 `unsupported`，那只是文案
-              （`native/src/gpu/profile.cpp:90` 只在 banner/doctor 里用这个标记，不拦运行）
+            - 上游 banner 会把 sm_80 印成 `unsupported`，那只是文案
+
+      - name: Move update channel to this build
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: update-sm80
+          name: tela sm_80 update channel
+          make_latest: false
+          overwrite_files: true
+          files: tela-dist-sm80-cu12.8.tar.gz
+          body: |
+            tela sm_80 (Ampere / A100) **update channel** — 上游最新构建，尚未 A100 实测。
+            - current: `sfumato-ai/tela` ${{ env.TELA_REF }} @ `${{ env.TELA_SHA }}`
+            - archive release: `tela-${{ env.TELA_REF }}-sm80`
+            - A100 实测通过的版本晋级到 `stable-sm80` 通道
