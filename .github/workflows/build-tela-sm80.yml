@@ -1,0 +1,170 @@
+name: build-tela-sm80
+
+# 上游 tela 的 release fatbin 只有 sm_86 / sm_89 / sm_120，A100 是 sm_80，
+# 官方 release 装不上，只能自己编。
+# 这个 workflow 专门编 Ampere 的 sm_80（A100 40G / 启智 A100 单卡）。
+#
+# 为什么用 CUDA 12.8 而不是 13.0：
+#   启智 A100 容器是 torch 2.6+cu124（驱动 550 级），CUDA 13 的二进制在里面起不来
+#   （libcudart.so.13 需要 580+ 驱动）。12.8 的 libcudart.so.12 带进 tela_dist/lib，
+#   配 LD_LIBRARY_PATH 就能在 cu124 容器里跑。
+#
+# 纯 CPU runner 编译，不占 GPU：nvcc 只生成 cubin。
+on:
+  workflow_dispatch:
+    inputs:
+      tela_ref:
+        description: "上游 tag 或 commit（留空 = 上游最新版，如 v0.5.22）"
+        required: false
+        type: string
+      force:
+        description: "已编译过也强制重编"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-tela-sm80
+  cancel-in-progress: false
+
+env:
+  TELA_REPO: https://github.com/sfumato-ai/tela.git
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      tela_ref: ${{ steps.resolve.outputs.tela_ref }}
+      tela_sha: ${{ steps.resolve.outputs.tela_sha }}
+    steps:
+      - name: Resolve upstream version
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.tela_ref }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          ref="$INPUT_REF"
+          if [ -z "$ref" ]; then
+            ref=$(git ls-remote --tags --refs "$TELA_REPO" 'v[0-9]*.[0-9]*.[0-9]*' \
+              | awk '{print $2}' | sed 's#refs/tags/##' | sort -V | tail -1)
+          fi
+          sha=$(git ls-remote "$TELA_REPO" "refs/tags/$ref^{}" | awk '{print $1}')
+          if [ -z "$sha" ]; then
+            sha=$(git ls-remote "$TELA_REPO" "refs/tags/$ref" | awk '{print $1}')
+          fi
+          if [ -z "$sha" ]; then
+            sha="$ref"
+          fi
+          asset="tela-dist-sm80-cu12.8-${sha:0:7}.tar.gz"
+          echo "上游目标: $ref @ $sha -> $asset"
+          should=true
+          if [ "$FORCE" != "true" ]; then
+            if gh api "repos/${{ github.repository }}/releases?per_page=100" \
+                 --jq '.[].assets[].name' | grep -qx "$asset"; then
+              echo "该版本已编译过，跳过"
+              should=false
+            fi
+          fi
+          {
+            echo "should_build=$should"
+            echo "tela_ref=$ref"
+            echo "tela_sha=$sha"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.8.1-devel-ubuntu24.04
+    env:
+      TELA_REF: ${{ needs.check.outputs.tela_ref }}
+      TELA_SHA: ${{ needs.check.outputs.tela_sha }}
+    steps:
+      - name: Toolchain
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends cmake ninja-build git ca-certificates tar xz-utils
+          cmake --version | head -1
+          g++ --version | head -1
+          nvcc --version | tail -2 | head -1
+
+      - name: Fetch tela
+        run: |
+          git init -q tela && cd tela
+          git remote add origin "$TELA_REPO"
+          git fetch -q --depth 1 origin "$TELA_SHA"
+          git checkout -q FETCH_HEAD
+          git rev-parse HEAD
+
+      - name: Configure (sm_80)
+        working-directory: tela
+        run: |
+          cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES=80 \
+            -DCMAKE_CXX_COMPILER=g++ -DCMAKE_CUDA_HOST_COMPILER=g++ \
+            -DTELA_TESTS=OFF -DTELA_ROOFLINE_BENCH=OFF
+
+      - name: Build (default all)
+        working-directory: tela
+        # 不挑 --target tela：CLI 可执行文件也叫 tela，会和库 target 撞名，用 all 最稳。
+        run: cmake --build build --parallel "$(nproc)"
+
+      - name: Install + verify cubin
+        working-directory: tela
+        run: |
+          cmake --install build --prefix "$GITHUB_WORKSPACE/dist"
+          ls -la "$GITHUB_WORKSPACE/dist/bin"
+          echo "sm_80 cubin 数量: $(cuobjdump --list-elf "$GITHUB_WORKSPACE/dist/bin/tela" | grep -c sm_80 || true)"
+          echo "--- 实际用到的 cubin 架构:"
+          cuobjdump --list-elf "$GITHUB_WORKSPACE/dist/bin/tela" | sed -n 's/.*\(sm_[0-9]*\).*/\1/p' | sort | uniq -c || true
+
+      - name: Bundle CUDA runtime
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/dist/lib"
+          # cu124 容器里没有 12.8 的 libcudart，自带一份，运行时 LD_LIBRARY_PATH 指过去
+          cp -v /usr/local/cuda/lib64/libcudart.so.12* "$GITHUB_WORKSPACE/dist/lib/" || true
+          echo "--- ldd:"; ldd "$GITHUB_WORKSPACE/dist/bin/tela" || true
+          echo "--- 无 GPU 冒烟:"
+          "$GITHUB_WORKSPACE/dist/bin/tela" --help 2>&1 | head -5 || true
+
+      - name: Package
+        shell: bash   # 容器 job 默认 sh(dash)，${VAR:0:7} 是 bash 语法
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          mv dist tela_dist
+          ASSET="tela-dist-sm80-cu12.8-${TELA_SHA:0:7}.tar.gz"
+          tar czf "$ASSET" tela_dist
+          ls -la "$ASSET"
+          du -h "$ASSET"
+          echo "ASSET=$ASSET" >> $GITHUB_ENV
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tela-dist-sm80
+          path: tela-dist-sm80-*.tar.gz
+          retention-days: 90
+
+      - name: Publish version release (archive)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: tela-${{ env.TELA_REF }}-sm80
+          name: tela ${{ env.TELA_REF }} sm_80 (A100)
+          make_latest: false
+          overwrite_files: true
+          files: tela-dist-sm80-cu12.8-*.tar.gz
+          body: |
+            tela sm_80 (Ampere / A100 40G) build
+            - upstream: `sfumato-ai/tela` ${{ env.TELA_REF }} @ `${{ env.TELA_SHA }}`
+            - cuda: 12.8.1 devel（自带 `libcudart.so.12`，可在 cu124 驱动/容器上跑）
+            - cmake: `-DCMAKE_CUDA_ARCHITECTURES=80`
+            - artifact contains `tela_dist/bin/tela`
+            - 运行时把 `tela_dist/lib` 加进 `LD_LIBRARY_PATH`
+            - 注意：上游 banner 会把 sm_80 印成 `unsupported`，那只是文案
+              （`native/src/gpu/profile.cpp:90` 只在 banner/doctor 里用这个标记，不拦运行）
