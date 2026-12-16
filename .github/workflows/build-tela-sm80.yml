@@ -11,6 +11,12 @@ name: build-tela-sm80
 #
 # 纯 CPU runner 编译，不占 GPU：nvcc 只生成 cubin。
 on:
+  # 改这个文件本身就触发一次编译（check 阶段会跳过已编译过的版本），
+  # 这样没有 workflow_dispatch 权限的 token 也能起构建。
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-tela-sm80.yml"
   workflow_dispatch:
     inputs:
       tela_ref:
