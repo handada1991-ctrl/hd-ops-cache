@@ -110,7 +110,11 @@ jobs:
       - name: Toolchain
         run: |
           apt-get update -qq
-          apt-get install -y -qq --no-install-recommends cmake ninja-build git ca-certificates tar xz-utils
+          apt-get install -y -qq --no-install-recommends ninja-build git ca-certificates tar xz-utils wget
+          # Ubuntu 22.04 自带 cmake 3.22，tela 要 >=3.28，用官方预编译包
+          wget -q https://github.com/Kitware/CMake/releases/download/v3.29.6/cmake-3.29.6-linux-x86_64.tar.gz
+          tar xzf cmake-3.29.6-linux-x86_64.tar.gz -C /opt
+          ln -sf /opt/cmake-3.29.6-linux-x86_64/bin/cmake /usr/local/bin/cmake
           cmake --version | head -1
           g++ --version | head -1
           nvcc --version | tail -2 | head -1
